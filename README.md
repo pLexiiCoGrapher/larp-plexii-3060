@@ -1,3 +1,14 @@
+# larp-plexii-3060 (Work in Progress)
+
+> **Work in Progress:** Custom security-hardened and NVIDIA RTX 3060 (12 GB) optimized fork of [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp) (CNF Build / Community Enhanced Fork of [VIctory](https://github.com/Marvisak/VIctory)), licensed under **GPL-3.0-or-later**.
+>
+> **Current WIP changes over upstream (`0ef11a7`):**
+> * **Security hardening:** UAC `runas` title arg allowlist, hardened `LoadLibraryExW` search flags, always-on virtual drive `..` normalization, case-insensitive `zip-logs` PII redaction, and bounded guest UTF-16 string reads.
+> * **GPU/CPU copy & barrier optimization:** Lossless overlap-trimming in `copy_send_refs` (single barrier-free copy list), zero-COM-refcount `heapfeed` arena staging with in-place contiguous coalescing, and scoped per-resource readback UAV barriers.
+> * **Driving stutter & stability fixes:** 60-frame grace window for `LARP_PIPELINE_WAIT_MS` to prevent 300–1,800 ms mid-driving PSO stalls, plus clean `SuspendX`/`ResumeX` command queue stubs (`0xb8`/`0xc0`).
+
+---
+
 # larp (Community Enhanced Fork)
 
 [![CI](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml)

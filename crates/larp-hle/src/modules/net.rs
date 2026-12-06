@@ -90,9 +90,10 @@ fn narrow(text: *const c_char) -> Option<String> {
 }
 
 fn wide(text: *const u16) -> Option<String> {
-    // SAFETY: the title passes a NUL-terminated string or null.
+    const MAX_GUEST_WIDE: usize = 32_768;
+    // SAFETY: the title passes a NUL-terminated string or null, bounded to `MAX_GUEST_WIDE`.
     (!text.is_null()).then(|| unsafe {
-        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let len = (0..MAX_GUEST_WIDE).take_while(|&i| *text.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
     })
 }

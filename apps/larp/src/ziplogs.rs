@@ -8,14 +8,49 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return haystack.to_owned();
+    }
+    let h_lower = haystack.to_ascii_lowercase();
+    let n_lower = needle.to_ascii_lowercase();
+    if h_lower.len() != haystack.len() {
+        return haystack.replace(needle, replacement);
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0usize;
+    for (idx, _) in h_lower.match_indices(&n_lower) {
+        if idx < last {
+            continue;
+        }
+        out.push_str(&haystack[last..idx]);
+        out.push_str(replacement);
+        last = idx + needle.len();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
 fn sanitize_text(input: &str) -> String {
     let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
-        }
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && profile.len() >= 4
+    {
+        let fwd = profile.replace('\\', "/");
+        out = replace_ascii_case_insensitive(&out, &profile, "C:\\Users\\<user>");
+        out = replace_ascii_case_insensitive(&out, &fwd, "C:/Users/<user>");
+    }
+    if let Ok(user) = std::env::var("USERNAME")
+        && user.len() >= 2
+    {
+        out = replace_ascii_case_insensitive(&out, &format!("\\Users\\{user}"), "\\Users\\<user>");
+        out = replace_ascii_case_insensitive(&out, &format!("/Users/{user}"), "/Users/<user>");
+        out = replace_ascii_case_insensitive(&out, &user, "<user>");
+    }
+    if let Ok(host) = std::env::var("COMPUTERNAME")
+        && host.len() >= 2
+    {
+        out = replace_ascii_case_insensitive(&out, &host, "<host>");
     }
     out
 }

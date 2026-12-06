@@ -366,8 +366,11 @@ pub(super) fn set_heap(mb: u32) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut params = format!("nv-profile --mb {mb}");
     // `larp run <title exe> ...`: the title's executable by its name.
+    // Strictly allowlist safe filename characters so a crafted CLI argument
+    // cannot break out of quotes and inject flags into the elevated `runas` process.
     if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
         && title.to_ascii_lowercase().ends_with(".exe")
+        && title.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         params.push_str(&format!(" --exe \"{title}\""));
     }

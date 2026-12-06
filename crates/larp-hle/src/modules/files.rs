@@ -158,23 +158,41 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         out.push(0);
         return Some(out);
     }
+    let backslash = u16::from(b'\\');
+    let dot = u16::from(b'.');
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
+    while out.last() == Some(&backslash) {
+        out.pop();
     }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
+    // Always normalize `.` and `..` clamped at the virtual drive root so
+    // `G:\..\..\..\...` cannot traverse outside the mapped folder.
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
         }
-    }));
+    }
+    if parts.is_empty() {
+        out.push(backslash);
+    } else {
+        for part in parts {
+            out.push(backslash);
+            out.extend_from_slice(part);
+        }
+        if tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
+            out.push(backslash);
+        }
+    }
     out.push(0);
     Some(out)
 }
+
+/// Maximum UTF-16 code units scanned from a guest pointer (matches Windows extended path limit).
+const MAX_GUEST_WIDE: usize = 32_768;
 
 /// A title's wide path: the host path when it is on a virtual drive, else
 /// the title's own pointer.
@@ -190,9 +208,9 @@ fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
-    // SAFETY: the title passes a NUL-terminated path.
+    // SAFETY: the title passes a NUL-terminated path, bounded to `MAX_GUEST_WIDE`.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = (0..MAX_GUEST_WIDE).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);

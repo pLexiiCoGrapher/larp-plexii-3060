@@ -56,11 +56,14 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// Frame on which a budgeted wait first dropped a draw with this pipeline
+    /// (`u64::MAX` if never dropped). Stays on `wait_budgeted` for up to
+    /// [`BUDGET_GRACE_FRAMES`] so multiple draws of a newly streamed world
+    /// shader in the same/adjacent frames do not immediately bypass
+    /// `LARP_PIPELINE_WAIT_MS` and freeze driving for 300-1800 ms while a
+    /// background worker compiles it; still falls back to a full wait after
+    /// the grace window so an unknown one-time draw is never lost forever (#335).
+    dropped_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -85,7 +88,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -104,7 +107,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -488,16 +491,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        let first_drop = p.dropped_frame.load(Ordering::Relaxed);
         if !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
+            && within_budget_grace(first_drop, frame)
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
             if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever.
-                p.dropped_once.store(true, Ordering::Relaxed);
+                let _ = p.dropped_frame.compare_exchange(
+                    u64::MAX,
+                    frame,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
             }
         } else if waits_for_all() {
             wait_for(p, frame);
@@ -509,6 +515,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Frames a newly streamed non-lasting graphics pipeline may stay on the
+/// per-frame wait budget (`LARP_PIPELINE_WAIT_MS`) while a background worker
+/// compiles it before falling back to a full blocking wait (~2 s at 30 FPS).
+const BUDGET_GRACE_FRAMES: u64 = 60;
+
+#[inline]
+fn within_budget_grace(first_drop: u64, frame: u64) -> bool {
+    first_drop == u64::MAX || frame.saturating_sub(first_drop) < BUDGET_GRACE_FRAMES
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1911,5 +1927,13 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn budget_grace_covers_same_and_adjacent_frames_then_falls_back() {
+        assert!(within_budget_grace(u64::MAX, 100));
+        assert!(within_budget_grace(100, 100));
+        assert!(within_budget_grace(100, 100 + BUDGET_GRACE_FRAMES - 1));
+        assert!(!within_budget_grace(100, 100 + BUDGET_GRACE_FRAMES));
     }
 }

@@ -476,6 +476,127 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     })
 }
 
+/// A trimmed, pairwise-disjoint slice of a [`CopyRef`] produced by
+/// [`copy_disjoint_slices`]: earlier copies partially overwritten by later
+/// copies in the same submission are trimmed to only their uncovered byte
+/// sub-ranges, eliminating redundant copy bytes and cross-run GPU barriers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisjointCopy {
+    src_idx: usize,
+    at: u64,
+    offset: u64,
+    len: u64,
+}
+
+fn copy_disjoint_slices(copies: &[CopyRef<'_>]) -> Vec<DisjointCopy> {
+    copy_disjoint_slices_core(copies.len(), |i| {
+        let c = &copies[i];
+        (c.to.as_raw() as usize, c.at, c.offset, c.len)
+    })
+}
+
+fn copy_disjoint_slices_core(
+    n: usize,
+    get: impl Fn(usize) -> (usize, u64, u64, u64),
+) -> Vec<DisjointCopy> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        let (_, at, offset, len) = get(0);
+        return if len == 0 {
+            Vec::new()
+        } else {
+            vec![DisjointCopy { src_idx: 0, at, offset, len }]
+        };
+    }
+    thread_local! {
+        static DISJOINT_SCRATCH: std::cell::RefCell<(
+            FastMap<usize, GenSpans>,
+            Vec<u64>,
+            Vec<(u64, u64)>,
+            u32,
+        )> = std::cell::RefCell::new((
+            FastMap::default(),
+            Vec::new(),
+            Vec::new(),
+            0,
+        ));
+    }
+    DISJOINT_SCRATCH.with(|cell| {
+        let (covered_map, scratch, overlaps, gen_ctr) = &mut *cell.borrow_mut();
+        *gen_ctr = gen_ctr.wrapping_add(1);
+        if *gen_ctr == 0 {
+            covered_map.clear();
+            *gen_ctr = 1;
+        }
+        let cur_gen = *gen_ctr;
+        let mut out = Vec::with_capacity(n);
+
+        for i in (0..n).rev() {
+            let (to, at, offset, len) = get(i);
+            if len == 0 {
+                continue;
+            }
+            let end = at.saturating_add(len);
+            if end <= at {
+                continue;
+            }
+            let entry = covered_map.entry(to).or_default();
+            if entry.gen_id != cur_gen {
+                entry.spans.0.clear();
+                entry.gen_id = cur_gen;
+            }
+            if !entry.spans.meets(at, end) {
+                out.push(DisjointCopy { src_idx: i, at, offset, len });
+                entry.spans.add(at, end, scratch);
+            } else if !entry.spans.covers(at, end) {
+                overlaps.clear();
+                if let Some((&a, &b)) = entry.spans.0.range(..=at).next_back()
+                    && b > at
+                {
+                    overlaps.push((a, b));
+                }
+                for (&a, &b) in entry.spans.0.range(at..end) {
+                    if a >= end {
+                        break;
+                    }
+                    overlaps.push((a, b));
+                }
+                let mut cursor = at;
+                for &(a, b) in overlaps.iter() {
+                    if a > cursor {
+                        out.push(DisjointCopy {
+                            src_idx: i,
+                            at: cursor,
+                            offset: offset + (cursor - at),
+                            len: a - cursor,
+                        });
+                    }
+                    cursor = cursor.max(b);
+                    if cursor >= end {
+                        break;
+                    }
+                }
+                if cursor < end {
+                    out.push(DisjointCopy {
+                        src_idx: i,
+                        at: cursor,
+                        offset: offset + (cursor - at),
+                        len: end - cursor,
+                    });
+                }
+                entry.spans.add(at, end, scratch);
+            }
+        }
+        if covered_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
+            covered_map.clear();
+            covered_map.shrink_to_fit();
+        }
+        out
+    })
+}
+
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
@@ -550,6 +671,71 @@ mod copy_runs_tests {
             let expected = copy_runs_ref(&case);
             let actual = copy_runs_core(case.len(), |i| case[i]);
             assert_eq!(actual, expected, "fuzz case failed: {case:?}");
+        }
+    }
+
+    #[test]
+    fn copy_disjoint_slices_matches_sequential_fuzz() {
+        let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let check = |ops: &[(usize, u64, u64, u64)], src: &[u8]| {
+            const BUF_LEN: usize = 128;
+            let mut seq: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+            for &(to, at, offset, len) in ops {
+                let buf = seq.entry(to).or_insert_with(|| vec![0xAAu8; BUF_LEN]);
+                let (a, o, l) = (at as usize, offset as usize, len as usize);
+                buf[a..a + l].copy_from_slice(&src[o..o + l]);
+            }
+            let slices = copy_disjoint_slices_core(ops.len(), |i| ops[i]);
+            // Verify zero overlaps and zero empty slices per destination buffer.
+            let mut by_buf: std::collections::HashMap<usize, Vec<(u64, u64)>> = std::collections::HashMap::new();
+            let mut par: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+            for s in &slices {
+                assert!(s.len > 0, "empty slice emitted");
+                let (to, _, _, _) = ops[s.src_idx];
+                by_buf.entry(to).or_default().push((s.at, s.at + s.len));
+                let buf = par.entry(to).or_insert_with(|| vec![0xAAu8; BUF_LEN]);
+                let (a, o, l) = (s.at as usize, s.offset as usize, s.len as usize);
+                buf[a..a + l].copy_from_slice(&src[o..o + l]);
+            }
+            for (to, mut ranges) in by_buf {
+                ranges.sort_unstable();
+                for w in ranges.windows(2) {
+                    assert!(w[0].1 <= w[1].0, "overlapping slices on buf {to}: {:?} vs {:?}", w[0], w[1]);
+                }
+            }
+            for (to, expected) in &seq {
+                let actual = par.get(to).map(|v| v.as_slice()).unwrap_or(&[0xAAu8; BUF_LEN]);
+                assert_eq!(actual, expected.as_slice(), "byte mismatch on buf {to} for ops {ops:?}");
+            }
+        };
+
+        let src: Vec<u8> = (0..512u32).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        // Targeted edge cases: partial left/right overlap, hole punched in middle, full overwrite, zero-len.
+        check(&[(1, 0, 0, 20), (1, 5, 40, 10)], &src);
+        check(&[(1, 0, 0, 20), (1, 10, 40, 20)], &src);
+        check(&[(1, 10, 0, 20), (1, 0, 40, 20)], &src);
+        check(&[(1, 0, 0, 30), (1, 5, 40, 5), (1, 15, 60, 5)], &src);
+        check(&[(1, 0, 0, 10), (1, 0, 20, 10), (1, 5, 0, 0)], &src);
+
+        for _ in 0..2000 {
+            let n = (next() % 45) as usize;
+            let bufs = 1 + (next() % 4) as usize;
+            let mut ops = Vec::with_capacity(n);
+            for _ in 0..n {
+                let to = 1 + (next() as usize % bufs);
+                let at = next() % 100;
+                let len = if next() % 20 == 0 { 0 } else { 1 + (next() % 24) };
+                let offset = next() % 400;
+                ops.push((to, at, offset, len));
+            }
+            check(&ops, &src);
         }
     }
 }
@@ -6684,7 +6870,7 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -6711,12 +6897,16 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
+            if let Some((ref queued, ref arenas, ref buffer)) = heap {
                 for q in queued {
+                    let from = match q.arena {
+                        Some(idx) => &arenas[idx],
+                        None => q.own.as_ref().expect("non-arena queued copy holds its own buffer"),
+                    };
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
                         to: buffer,
-                        from: &q.buffer,
+                        from,
                         offset: q.offset,
                         at: q.at,
                         len: q.len,
@@ -6741,11 +6931,11 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            if let Some((queued, _arenas, _buffer)) = heap {
                 for q in queued {
-                    if q.arena.is_none() {
+                    if let Some(own) = q.own {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(own);
                     }
                 }
             }
@@ -6769,10 +6959,27 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(owned.len());
+                let mut seen_raw: Vec<*mut std::ffi::c_void> = Vec::with_capacity(owned.len());
+                for send in &owned {
+                    let raw = send.copy.buffer.as_raw();
+                    if !seen_raw.contains(&raw) {
+                        seen_raw.push(raw);
+                        uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    // SAFETY: borrowed pointer; barrier does not release it.
+                                    pResource: std::mem::transmute_copy(&send.copy.buffer),
+                                }),
+                            },
+                        });
+                    }
+                }
+                if !uav_barriers.is_empty() {
+                    list.ResourceBarrier(&uav_barriers);
+                }
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -6947,6 +7154,71 @@ impl Host {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
+        if opt && copies.iter().all(|c| c.to.as_raw() != c.from.as_raw()) {
+            let mut slices = copy_disjoint_slices(copies);
+            if slices.is_empty() {
+                return;
+            }
+            if slices.len() > 2 {
+                slices.sort_unstable_by_key(|s| {
+                    let c = &copies[s.src_idx];
+                    (c.to.as_raw() as usize, c.from.as_raw() as usize, s.at)
+                });
+            }
+            let Some((lease, list)) = self.copy_list() else {
+                fail(format_args!("no list for the copy queue"));
+            };
+            let mut local = [0u64; 2 * COPY_CLASSES];
+            // SAFETY: `list` is open on this thread's copy allocator; buffers
+            // stay live until `number` finishes; all slices are pairwise
+            // disjoint in destination address space so one barrier-free list suffices.
+            let sent = unsafe {
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let mut i = 0;
+                    while i < slices.len() {
+                        let first_s = slices[i];
+                        let first = &copies[first_s.src_idx];
+                        let mut len = first_s.len;
+                        let to_raw = first.to.as_raw();
+                        let from_raw = first.from.as_raw();
+                        while i + 1 < slices.len() {
+                            let next_s = slices[i + 1];
+                            let next = &copies[next_s.src_idx];
+                            if next.class as usize == first.class as usize
+                                && next.to.as_raw() == to_raw
+                                && next.from.as_raw() == from_raw
+                                && first_s.at + len == next_s.at
+                                && first_s.offset + len == next_s.offset
+                            {
+                                len += next_s.len;
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        list.CopyBufferRegion(first.to, first_s.at, first.from, first_s.offset, len);
+                        local[2 * first.class as usize] += 1;
+                        local[2 * first.class as usize + 1] += len;
+                        i += 1;
+                    }
+                    list.Close()?;
+                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })
+            };
+            if let Err(e) = sent {
+                fail(format_args!("copies could not be sent on the copy queue ({e})"));
+            }
+            keep_copy(number, (lease, list));
+            for (idx, val) in local.into_iter().enumerate() {
+                if val != 0 {
+                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            return;
+        }
         let mut runs = copy_runs(copies);
         if runs.is_empty() {
             return;

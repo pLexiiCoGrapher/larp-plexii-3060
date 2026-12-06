@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
@@ -432,7 +433,27 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
+        let mut seen_raw: Vec<*mut std::ffi::c_void> = Vec::with_capacity(copies.len());
+        for c in copies {
+            let raw = c.shadow.buffer.as_raw();
+            if !seen_raw.contains(&raw) {
+                seen_raw.push(raw);
+                uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: borrowed pointer; barrier does not release it.
+                            pResource: std::mem::transmute_copy(&c.shadow.buffer),
+                        }),
+                    },
+                });
+            }
+        }
+        if !uav_barriers.is_empty() {
+            list.ResourceBarrier(&uav_barriers);
+        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

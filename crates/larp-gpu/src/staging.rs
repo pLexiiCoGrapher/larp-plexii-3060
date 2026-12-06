@@ -45,12 +45,26 @@ pub(crate) struct Piece {
     pub(crate) arena: Option<usize>,
 }
 
+/// Arena-indexed upload cut that avoids per-piece COM `AddRef`/`Release` for
+/// high-frequency callers (`crate::heapfeed`). Arena buffers are cloned once
+/// per submission via [`Staging::arena_buffers`].
+pub(crate) struct FastPiece {
+    /// Own upload buffer when `arena` is `None` (`len > ARENA_PIECE_MOST`).
+    pub(crate) own: Option<ID3D12Resource>,
+    pub(crate) offset: u64,
+    pub(crate) data: *mut u8,
+    pub(crate) arena: Option<usize>,
+}
+
 /// One arena of upload memory.
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
-    /// Bytes cut since it was last (re)started.
+    /// Bytes cut since it was last (re)started (16-byte aligned).
     used: u64,
+    /// Unaligned end of the most recent cut in this arena, for in-place
+    /// contiguous coalescing via [`Staging::try_extend_last`].
+    last_end: u64,
     /// Pieces cut and not yet taken by a submission.
     waiting: u32,
     /// The highest submission that took a piece of it: it is used again
@@ -104,9 +118,10 @@ impl Staging {
                 return Err(want(false));
             };
             self.arenas[i].used = 0;
+            self.arenas[i].last_end = 0;
             self.current = Some(i);
         }
-        Ok(self.cut_current(piece))
+        Ok(self.cut_current(piece, len))
     }
 
     /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
@@ -127,12 +142,12 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, last_end: 0, waiting: 0, sent_in: 0 });
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             self.current = Some(self.arenas.len() - 1);
         }
-        Ok(self.cut_current(piece))
+        Ok(self.cut_current(piece, len))
     }
 
     /// [`Staging::cut_with`] of `made` where there is some and it holds the
@@ -149,16 +164,100 @@ impl Staging {
         }
     }
 
+    /// Like [`Staging::cut_from`], but skips per-piece COM `ID3D12Resource::clone`
+    /// for arena-backed pieces.
+    pub(crate) fn cut_fast(&mut self, len: u64, made: &mut Option<Made>) -> Result<FastPiece, Want> {
+        if let Some(m) = made.take() {
+            if m.own {
+                if m.len >= len {
+                    return Ok(FastPiece { own: Some(m.buffer), offset: 0, data: m.data, arena: None });
+                }
+                *made = Some(m);
+            } else if len <= ARENA_PIECE_MOST {
+                self.arenas.push(Arena { buffer: m.buffer, data: m.data, used: 0, last_end: 0, waiting: 0, sent_in: 0 });
+                let piece = len.max(1).next_multiple_of(16);
+                if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+                    self.current = Some(self.arenas.len() - 1);
+                }
+                return Ok(self.cut_current_fast(piece, len));
+            } else {
+                *made = Some(m);
+            }
+        }
+        let (name, made_fn) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made: made_fn };
+        if len > ARENA_PIECE_MOST {
+            return Err(want(true));
+        }
+        let piece = len.max(1).next_multiple_of(16);
+        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+            let finished = crate::host::finished();
+            let current = self.current;
+            let free = self
+                .arenas
+                .iter()
+                .enumerate()
+                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+            let Some(i) = free else {
+                return Err(want(false));
+            };
+            self.arenas[i].used = 0;
+            self.arenas[i].last_end = 0;
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_fast(piece, len))
+    }
+
+    /// Extends the immediately preceding arena cut in place by `extra` bytes
+    /// when `arena_idx` is still current, no other cut intervened (`last_end ==
+    /// expected_end`), and the arena has room. Keeps `waiting` unchanged because
+    /// the caller extends its existing queued entry instead of pushing a new one.
+    pub(crate) fn try_extend_last(&mut self, arena_idx: usize, expected_end: u64, extra: u64) -> Option<*mut u8> {
+        if extra == 0 || self.current != Some(arena_idx) {
+            return None;
+        }
+        let a = self.arenas.get_mut(arena_idx)?;
+        if a.last_end != expected_end {
+            return None;
+        }
+        let new_end = expected_end.checked_add(extra)?;
+        let new_used = new_end.next_multiple_of(16);
+        if new_used > ARENA {
+            return None;
+        }
+        a.last_end = new_end;
+        a.used = new_used;
+        // SAFETY: `[expected_end, new_end)` lies within `ARENA`.
+        Some(unsafe { a.data.add(expected_end as usize) })
+    }
+
+    /// Clones each arena's host buffer once for a batched send.
+    pub(crate) fn arena_buffers(&self) -> Vec<ID3D12Resource> {
+        self.arenas.iter().map(|a| a.buffer.clone()).collect()
+    }
+
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
-    fn cut_current(&mut self, piece: u64) -> Piece {
+    fn cut_current(&mut self, piece: u64, raw_len: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
         let a = &mut self.arenas[i];
         let at = a.used;
         a.used += piece;
+        a.last_end = at + raw_len;
         a.waiting += 1;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+    }
+
+    fn cut_current_fast(&mut self, piece: u64, raw_len: u64) -> FastPiece {
+        let i = self.current.expect("an arena with room is current");
+        let a = &mut self.arenas[i];
+        let at = a.used;
+        a.used += piece;
+        a.last_end = at + raw_len;
+        a.waiting += 1;
+        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        FastPiece { own: None, offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by

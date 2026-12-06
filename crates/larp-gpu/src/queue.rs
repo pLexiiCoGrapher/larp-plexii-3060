@@ -1120,10 +1120,20 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
     }
 }
 
+extern "system" fn suspend_x(_this: This, _flags: u32) -> i32 {
+    tracing::debug!("command queue: SuspendX (no-op on Windows host)");
+    0
+}
+
+extern "system" fn resume_x(_this: This) -> i32 {
+    tracing::debug!("command queue: ResumeX (no-op on Windows host)");
+    0
+}
+
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 14] = [
+const METHODS: [(usize, *const ()); 16] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1134,6 +1144,8 @@ const METHODS: [(usize, *const ()); 14] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 (newer 0xb8) SuspendX
+    (22, resume_x as *const ()),             // 0xb0 (newer 0xc0) ResumeX
     (26, desc as *const ()),                 // 0xd0
     // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
     // it, and it does not run (`crate::pager`); a call is said by the
